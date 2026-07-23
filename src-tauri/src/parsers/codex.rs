@@ -14,7 +14,8 @@ use crate::parsers::{
 };
 
 pub struct CodexParser {
-    base_dir: PathBuf,
+    base_dirs: Vec<PathBuf>,
+    title_catalog_dir: Option<PathBuf>,
 }
 
 impl Default for CodexParser {
@@ -25,15 +26,31 @@ impl Default for CodexParser {
 
 impl CodexParser {
     pub fn new() -> Self {
-        let base_dir = resolve_codex_home_dir().join("sessions");
-        Self { base_dir }
+        let home = resolve_codex_home_dir();
+        Self {
+            base_dirs: vec![home.join("sessions"), home.join("archived_sessions")],
+            title_catalog_dir: Some(home),
+        }
     }
 
     /// Test-only constructor that lets callers point the parser at a fixture
     /// directory instead of `~/.codex/sessions`.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_base_dir(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dirs: vec![base_dir],
+            title_catalog_dir: None,
+        }
+    }
+
+    /// Reads Codex's optional native title catalog. The transcript remains the
+    /// source of truth for every other field, and an unavailable/changed SQLite
+    /// schema simply leaves its JSONL-derived title intact.
+    fn native_titles(&self) -> HashMap<String, String> {
+        self.title_catalog_dir
+            .as_deref()
+            .map(read_codex_thread_titles)
+            .unwrap_or_default()
     }
 
     fn parse_jsonl_summary(
@@ -93,27 +110,27 @@ impl CodexParser {
 
             match msg_type {
                 "session_meta" => {
-                    if let Some(payload) = value.get("payload") {
-                        conversation_id = payload
-                            .get("id")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string());
-                        cwd = payload
-                            .get("cwd")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string());
-                        _cli_version = payload
-                            .get("cli_version")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string());
-                        git_branch = payload
-                            .get("git")
-                            .and_then(|g| g.get("branch"))
-                            .and_then(|b| b.as_str())
-                            .map(|s| s.to_string());
-                    }
+                    let payload = value.get("payload").unwrap_or(&value);
+                    conversation_id = payload
+                        .get("id")
+                        .or_else(|| payload.get("session_id"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string());
+                    cwd = payload
+                        .get("cwd")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string());
+                    _cli_version = payload
+                        .get("cli_version")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string());
+                    git_branch = payload
+                        .get("git")
+                        .and_then(|g| g.get("branch"))
+                        .and_then(|b| b.as_str())
+                        .map(|s| s.to_string());
                 }
-                "turn_context" if model.is_none() => {
+                "turn_context" => {
                     model = value
                         .get("payload")
                         .and_then(|p| p.get("model"))
@@ -281,29 +298,31 @@ fn resolve_codex_home_dir_from(
 impl AgentParser for CodexParser {
     fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
         let mut conversations = Vec::new();
-
-        if !self.base_dir.exists() {
-            return Ok(conversations);
-        }
-
-        for entry in WalkDir::new(&self.base_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path().to_path_buf();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        let native_titles = self.native_titles();
+        for base_dir in &self.base_dirs {
+            if !base_dir.exists() {
                 continue;
             }
-            let fname = path.file_name().unwrap_or_default().to_string_lossy();
-            if !fname.starts_with("rollout-") {
-                continue;
-            }
-
-            match super::summary_cache::get_or_parse(AgentType::Codex, &path, || {
-                self.parse_jsonl_summary(&path)
-            }) {
-                Ok(Some(summary)) => conversations.push(summary),
-                _ => continue,
+            for entry in WalkDir::new(base_dir).into_iter().filter_map(|e| e.ok()) {
+                let path = entry.path().to_path_buf();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                if !fname.starts_with("rollout-") {
+                    continue;
+                }
+                match super::summary_cache::get_or_parse(AgentType::Codex, &path, || {
+                    self.parse_jsonl_summary(&path)
+                }) {
+                    Ok(Some(mut summary)) => {
+                        if let Some(title) = native_titles.get(&summary.id) {
+                            summary.title = Some(title.clone());
+                        }
+                        conversations.push(summary);
+                    }
+                    _ => continue,
+                }
             }
         }
 
@@ -312,24 +331,24 @@ impl AgentParser for CodexParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
-        if !self.base_dir.exists() {
-            return Err(ParseError::ConversationNotFound(
-                conversation_id.to_string(),
-            ));
-        }
-
-        // Find the conversation file by walking the directory tree
-        for entry in WalkDir::new(&self.base_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path().to_path_buf();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        for base_dir in &self.base_dirs {
+            if !base_dir.exists() {
                 continue;
             }
-            let fname = path.file_name().unwrap_or_default().to_string_lossy();
-            if fname.contains(conversation_id) {
-                return self.parse_conversation_detail(&path, conversation_id);
+            // Find the conversation file by walking each configured history tree.
+            for entry in WalkDir::new(base_dir).into_iter().filter_map(|e| e.ok()) {
+                let path = entry.path().to_path_buf();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                if fname.contains(conversation_id) {
+                    let mut detail = self.parse_conversation_detail(&path, conversation_id)?;
+                    if let Some(title) = self.native_titles().get(conversation_id) {
+                        detail.summary.title = Some(title.clone());
+                    }
+                    return Ok(detail);
+                }
             }
         }
 
@@ -337,6 +356,59 @@ impl AgentParser for CodexParser {
             conversation_id.to_string(),
         ))
     }
+}
+
+/// Return titles from the highest versioned `state_<n>.sqlite` file in a
+/// Codex home directory. The app owns this undocumented schema, so every I/O,
+/// locking, or schema error deliberately degrades to an empty catalog.
+fn read_codex_thread_titles(home: &std::path::Path) -> HashMap<String, String> {
+    let Ok(entries) = fs::read_dir(home) else {
+        return HashMap::new();
+    };
+    let state_db = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            let version = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse::<u64>()
+                .ok()?;
+            path.is_file().then_some((version, path))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, path)| path);
+    let Some(state_db) = state_db else {
+        return HashMap::new();
+    };
+
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(connection) = rusqlite::Connection::open_with_flags(state_db, flags) else {
+        return HashMap::new();
+    };
+    if connection.busy_timeout(std::time::Duration::from_secs(2)).is_err() {
+        return HashMap::new();
+    }
+    let Ok(mut statement) = connection
+        .prepare("SELECT id, title FROM threads WHERE title IS NOT NULL AND title != ''")
+    else {
+        return HashMap::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return HashMap::new();
+    };
+
+    rows.filter_map(Result::ok)
+        .filter_map(|(id, title)| {
+            let id = id.trim();
+            let title = title.trim();
+            (!id.is_empty() && !title.is_empty()).then(|| (id.to_string(), title.to_string()))
+        })
+        .collect()
 }
 
 fn parse_codex_json_arg(payload: &serde_json::Value) -> Option<serde_json::Value> {
@@ -958,28 +1030,25 @@ impl CodexParser {
 
             match msg_type {
                 "session_meta" => {
-                    if let Some(payload) = value.get("payload") {
-                        cwd = payload
-                            .get("cwd")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string());
-                        git_branch = payload
-                            .get("git")
-                            .and_then(|g| g.get("branch"))
-                            .and_then(|b| b.as_str())
-                            .map(|s| s.to_string());
-                    }
+                    let payload = value.get("payload").unwrap_or(&value);
+                    cwd = payload
+                        .get("cwd")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string());
+                    git_branch = payload
+                        .get("git")
+                        .and_then(|g| g.get("branch"))
+                        .and_then(|b| b.as_str())
+                        .map(|s| s.to_string());
                 }
                 "turn_context" => {
                     // A new API turn means any prior agent lifecycle is complete.
                     active_agent_count = 0;
-                    if model.is_none() {
-                        model = value
-                            .get("payload")
-                            .and_then(|p| p.get("model"))
-                            .and_then(|m| m.as_str())
-                            .map(|s| s.to_string());
-                    }
+                    model = value
+                        .get("payload")
+                        .and_then(|p| p.get("model"))
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_string());
                     last_turn_context_ts = parse_codex_timestamp(&value);
                 }
                 "event_msg" => {
@@ -1199,10 +1268,8 @@ impl CodexParser {
                                 // instead of one card per section. If no grouped
                                 // summary arrives (interrupted/older rollouts), the
                                 // buffer is flushed on its own and nothing is lost.
-                                let text = payload
-                                    .get("text")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("");
+                                let text =
+                                    payload.get("text").and_then(|t| t.as_str()).unwrap_or("");
                                 if !text.trim().is_empty() {
                                     pending_reasoning.push(text.to_string());
                                     pending_reasoning_ts = Some(timestamp);
@@ -1367,9 +1434,7 @@ impl CodexParser {
                                     .map(|parts| {
                                         parts
                                             .iter()
-                                            .filter_map(|p| {
-                                                p.get("text").and_then(|t| t.as_str())
-                                            })
+                                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                                             .filter(|t| !t.trim().is_empty())
                                             .collect::<Vec<_>>()
                                             .join("\n\n")
@@ -1598,10 +1663,7 @@ impl CodexParser {
                                                     completed_at: Some(timestamp),
                                                 });
                                                 messages.push(UnifiedMessage {
-                                                    id: format!(
-                                                        "tool-result-{}",
-                                                        messages.len()
-                                                    ),
+                                                    id: format!("tool-result-{}", messages.len()),
                                                     role: MessageRole::Tool,
                                                     content: vec![ContentBlock::ToolResult {
                                                         tool_use_id,
@@ -1630,11 +1692,8 @@ impl CodexParser {
                                             // just `completed`): an errored/notFound
                                             // close with no wait must not lose its
                                             // message or its error state.
-                                            if let Some(prev) =
-                                                output_obj.get("previous_status")
-                                            {
-                                                let (st, msg) =
-                                                    extract_wait_agent_status(prev);
+                                            if let Some(prev) = output_obj.get("previous_status") {
+                                                let (st, msg) = extract_wait_agent_status(prev);
                                                 if let Some(text) = msg {
                                                     agent_fallback_results
                                                         .entry(agent_id.clone())
@@ -1826,7 +1885,8 @@ impl CodexParser {
                                     *is_error = true;
                                 }
                                 if let Some(dir) = session_dir {
-                                    let stats = agent_stats_cache.entry(agent_id.to_string())
+                                    let stats = agent_stats_cache
+                                        .entry(agent_id.to_string())
                                         .or_insert_with(|| {
                                             parse_codex_subagent_stats(dir, agent_id)
                                         });
@@ -2261,9 +2321,9 @@ fn response_item_user_has_image(payload: &serde_json::Value) -> bool {
         .get("content")
         .and_then(|c| c.as_array())
         .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("type").and_then(|v| v.as_str()) == Some("input_image")
-            })
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("input_image"))
         })
 }
 
@@ -2427,11 +2487,94 @@ mod tests {
     use crate::models::{
         ContentBlock, MessageRole, MessageTurn, SessionStats, TurnRole, TurnUsage, UnifiedMessage,
     };
+    use crate::parsers::AgentParser;
     use chrono::{DateTime, Duration, Utc};
     use std::env;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn scans_archived_rollouts_and_uses_latest_turn_model() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = env::temp_dir().join(format!("codeg-codex-archive-{unique}"));
+        let sessions = root.join("sessions");
+        let archived = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).expect("sessions directory");
+        fs::create_dir_all(&archived).expect("archive directory");
+        fs::write(
+            archived.join("rollout-archived.jsonl"),
+            concat!(
+                "{\"timestamp\":\"2026-07-01T10:00:00Z\",\"type\":\"session_meta\",\"id\":\"archived-1\",\"cwd\":\"/tmp/demo\"}\n",
+                "{\"timestamp\":\"2026-07-01T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-old\"}}\n",
+                "{\"timestamp\":\"2026-07-01T10:00:02Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-new\"}}\n",
+                "{\"timestamp\":\"2026-07-01T10:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"inspect archive\"}}\n"
+            ),
+        )
+        .expect("rollout");
+
+        let parser = CodexParser {
+            base_dirs: vec![sessions, archived],
+            title_catalog_dir: None,
+        };
+        let summaries = parser.list_conversations().expect("list conversations");
+        fs::remove_dir_all(&root).expect("remove fixture");
+
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "archived-1");
+        assert_eq!(summaries[0].model.as_deref(), Some("gpt-new"));
+    }
+
+    #[test]
+    fn native_sqlite_title_overrides_jsonl_title_from_latest_state_database() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = env::temp_dir().join(format!("codeg-codex-title-{unique}"));
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).expect("sessions directory");
+        fs::write(
+            sessions.join("rollout-title-1.jsonl"),
+            concat!(
+                "{\"timestamp\":\"2026-07-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"title-1\",\"cwd\":\"/tmp/demo\"}}\n",
+                "{\"timestamp\":\"2026-07-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"JSONL fallback title\"}}\n"
+            ),
+        )
+        .expect("rollout");
+
+        for (version, title) in [(4, "Older title"), (5, "Native Codex title")] {
+            let connection = rusqlite::Connection::open(root.join(format!("state_{version}.sqlite")))
+                .expect("open state database");
+            connection
+                .execute("CREATE TABLE threads (id TEXT, title TEXT)", [])
+                .expect("create threads table");
+            connection
+                .execute(
+                    "INSERT INTO threads (id, title) VALUES (?1, ?2)",
+                    rusqlite::params!["title-1", title],
+                )
+                .expect("insert title");
+        }
+
+        let parser = CodexParser {
+            base_dirs: vec![sessions],
+            title_catalog_dir: Some(root.clone()),
+        };
+        let summary = parser
+            .list_conversations()
+            .expect("list conversations")
+            .pop()
+            .expect("summary");
+        let detail = parser.get_conversation("title-1").expect("detail");
+        fs::remove_dir_all(&root).expect("remove fixture");
+
+        assert_eq!(summary.title.as_deref(), Some("Native Codex title"));
+        assert_eq!(detail.summary.title.as_deref(), Some("Native Codex title"));
+    }
 
     #[test]
     fn skips_agents_instructions_title_candidate() {
@@ -2831,8 +2974,7 @@ mod tests {
 
         // active → create_goal, objective + status carried in the tool_result.
         let create_id = find("create_goal");
-        let create_out: serde_json::Value =
-            serde_json::from_str(&outputs[&create_id]).unwrap();
+        let create_out: serde_json::Value = serde_json::from_str(&outputs[&create_id]).unwrap();
         assert_eq!(create_out["goal"]["status"], "active");
         assert_eq!(create_out["goal"]["objective"], "Refactor the auth module");
         // Distinct goal events get distinct (occurrence-addressed) ids.
@@ -2840,8 +2982,7 @@ mod tests {
 
         // budgetLimited → update_goal with the status normalized to snake_case.
         let update_id = find("update_goal");
-        let update_out: serde_json::Value =
-            serde_json::from_str(&outputs[&update_id]).unwrap();
+        let update_out: serde_json::Value = serde_json::from_str(&outputs[&update_id]).unwrap();
         assert_eq!(update_out["goal"]["status"], "budget_limited");
         assert_eq!(update_out["goal"]["tokensUsed"], 5200);
         let update_in: serde_json::Value = serde_json::from_str(&inputs[&update_id]).unwrap();
@@ -2995,8 +3136,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-goaltext-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-goaltext-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"gt-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"/goal Analyze the README\"}}\n",
@@ -3014,7 +3154,10 @@ mod tests {
             .iter()
             .filter(|t| matches!(t.role, TurnRole::User))
             .count();
-        assert_eq!(user_turns, 1, "real user_message not duplicated by synthesis");
+        assert_eq!(
+            user_turns, 1,
+            "real user_message not duplicated by synthesis"
+        );
         let user_text = detail
             .turns
             .iter()
@@ -3043,8 +3186,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-goaldup-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-goaldup-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"gd-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Investigate auth\",\"status\":\"active\"}}}\n",
@@ -3092,8 +3234,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-goalconfirm-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-goalconfirm-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"gc-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Build a static page\",\"status\":\"active\"}}}\n",
@@ -3161,8 +3302,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-sumconfirm-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-sumconfirm-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sc-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Build a static page\",\"status\":\"active\"}}}\n",
@@ -3197,8 +3337,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-sumgoal-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-sumgoal-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sg-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Build a static test page\",\"status\":\"active\"}}}\n",
@@ -3214,10 +3353,7 @@ mod tests {
             .expect("summary present");
 
         // Objective wins as title; the internal-context text never leaks in.
-        assert_eq!(
-            summary.title.as_deref(),
-            Some("Build a static test page")
-        );
+        assert_eq!(summary.title.as_deref(), Some("Build a static test page"));
         // The synthesized user turn (+1) plus the agent_message (+1).
         assert_eq!(summary.message_count, 2);
 
@@ -3232,8 +3368,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-sumname-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-sumname-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sn-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Build a static test page\",\"status\":\"active\"}}}\n",
@@ -3264,8 +3399,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-sumimg-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-sumimg-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"si-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Do the thing\",\"status\":\"active\"}}}\n",
@@ -3316,8 +3450,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-sumnull-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-sumnull-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"snl-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":null}}\n",
@@ -3349,8 +3482,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time ok")
             .as_nanos();
-        let path: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-gtxt-{nanos}.jsonl"));
+        let path: PathBuf = env::temp_dir().join(format!("codeg-codex-gtxt-{nanos}.jsonl"));
         let content = concat!(
             "{\"timestamp\":\"2026-03-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"gt2-1\",\"cwd\":\"/tmp/demo\"}}\n",
             "{\"timestamp\":\"2026-03-01T10:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_goal_updated\",\"goal\":{\"objective\":\"Do X\",\"status\":\"active\"}}}\n",
@@ -3402,8 +3534,7 @@ mod tests {
             .as_nanos();
 
         // (a) terminal-only goal → no capture, no synthetic count/title.
-        let path_a: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-term-{nanos}.jsonl"));
+        let path_a: PathBuf = env::temp_dir().join(format!("codeg-codex-term-{nanos}.jsonl"));
         fs::write(
             &path_a,
             concat!(
@@ -3419,13 +3550,15 @@ mod tests {
             .expect("ok")
             .expect("present");
         assert_eq!(summary_a.title, None, "terminal goal is not a title");
-        assert_eq!(summary_a.message_count, 1, "no synthetic user for terminal goal");
+        assert_eq!(
+            summary_a.message_count, 1,
+            "no synthetic user for terminal goal"
+        );
         let _ = fs::remove_file(&path_a);
 
         // (b) terminal THEN active → the active objective is captured (not the
         // terminal one), matching the detail parser's first-create_goal capture.
-        let path_b: PathBuf =
-            env::temp_dir().join(format!("codeg-codex-termact-{nanos}.jsonl"));
+        let path_b: PathBuf = env::temp_dir().join(format!("codeg-codex-termact-{nanos}.jsonl"));
         fs::write(
             &path_b,
             concat!(
@@ -4035,7 +4168,11 @@ mod tests {
                 serde_json::json!({"agent_b":{"completed":"B_RESULT_TOKEN"}}),
             ),
             narration("2026-06-27T10:00:09Z", "NARRATION_MID B back waiting A"),
-            wait("2026-06-27T10:00:10Z", "wait_2", serde_json::json!(["agent_a"])),
+            wait(
+                "2026-06-27T10:00:10Z",
+                "wait_2",
+                serde_json::json!(["agent_a"]),
+            ),
             wait_out(
                 "2026-06-27T10:00:11Z",
                 "wait_2",
@@ -4429,8 +4566,7 @@ mod tests {
                 _ => None,
             })
             .expect("spawn Agent capsule present");
-        let parsed: serde_json::Value =
-            serde_json::from_str(input).expect("spawn input is JSON");
+        let parsed: serde_json::Value = serde_json::from_str(input).expect("spawn input is JSON");
         assert_eq!(
             parsed.get("agent_id").and_then(|v| v.as_str()),
             Some("AGENT_UUID_X"),

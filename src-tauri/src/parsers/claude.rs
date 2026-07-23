@@ -439,6 +439,7 @@ impl ClaudeParser {
         let mut model: Option<String> = None;
         let mut title: Option<String> = None;
         let mut ai_title: Option<String> = None;
+        let mut summary_title: Option<String> = None;
         let mut first_timestamp: Option<DateTime<Utc>> = None;
         let mut last_timestamp: Option<DateTime<Utc>> = None;
         let mut message_count: u32 = 0;
@@ -480,6 +481,25 @@ impl ClaudeParser {
                     }
                 }
             }
+            match msg_type {
+                "custom-title" => {
+                    if let Some(t) = value.get("customTitle").and_then(|v| v.as_str()) {
+                        let t = t.trim();
+                        if !t.is_empty() {
+                            summary_title = Some(truncate_str(t, 100));
+                        }
+                    }
+                }
+                "summary" => {
+                    if let Some(t) = value.get("summary").and_then(|v| v.as_str()) {
+                        let t = t.trim();
+                        if !t.is_empty() {
+                            summary_title = Some(truncate_str(t, 100));
+                        }
+                    }
+                }
+                _ => {}
+            }
 
             if conversation_id.is_none() {
                 conversation_id = value
@@ -520,7 +540,7 @@ impl ClaudeParser {
                 message_count += 1;
 
                 // Extract model from assistant messages
-                if msg_type == "assistant" && model.is_none() {
+                if msg_type == "assistant" {
                     model = value
                         .get("message")
                         .and_then(|m| m.get("model"))
@@ -551,8 +571,9 @@ impl ClaudeParser {
         let folder_path = cwd.clone();
         let folder_name = folder_path.as_ref().map(|p| folder_name_from_path(p));
 
-        // Prefer Claude Code's own AI-generated title when present.
-        let title = ai_title.or(title);
+        // A user rename/summary is authoritative; the generated title is the
+        // next-best provider hint, ahead of a first-prompt fallback.
+        let title = summary_title.or(ai_title).or(title);
 
         Ok(Some(ConversationSummary {
             id,
@@ -602,6 +623,13 @@ impl AgentParser for ClaudeParser {
             };
             let project_dir = entry.path();
             if !project_dir.is_dir() {
+                continue;
+            }
+            if project_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("agent-"))
+            {
                 continue;
             }
 
@@ -690,6 +718,7 @@ pub(crate) struct ClaudeRecordAccumulator {
     pub(crate) model: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) ai_title: Option<String>,
+    pub(crate) summary_title: Option<String>,
     pub(crate) first_timestamp: Option<DateTime<Utc>>,
     pub(crate) last_timestamp: Option<DateTime<Utc>>,
     /// A prompt-expanding slash command is buffered (with its promptId) until
@@ -716,6 +745,7 @@ impl ClaudeRecordAccumulator {
             model: None,
             title: None,
             ai_title: None,
+            summary_title: None,
             first_timestamp: None,
             last_timestamp: None,
             pending_command: None,
@@ -747,6 +777,7 @@ impl ClaudeRecordAccumulator {
             model,
             title,
             ai_title,
+            summary_title,
             first_timestamp,
             last_timestamp,
             pending_command,
@@ -784,6 +815,25 @@ impl ClaudeRecordAccumulator {
                     *ai_title = Some(truncate_str(t, 100));
                 }
             }
+        }
+        match msg_type {
+            "custom-title" => {
+                if let Some(t) = value.get("customTitle").and_then(|v| v.as_str()) {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        *summary_title = Some(truncate_str(t, 100));
+                    }
+                }
+            }
+            "summary" => {
+                if let Some(t) = value.get("summary").and_then(|v| v.as_str()) {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        *summary_title = Some(truncate_str(t, 100));
+                    }
+                }
+            }
+            _ => {}
         }
 
         if cwd.is_none() {
@@ -1013,9 +1063,7 @@ impl ClaudeRecordAccumulator {
                     .and_then(|m| m.as_str())
                     .map(|s| s.to_string());
 
-                if model.is_none() {
-                    *model = msg_model.clone();
-                }
+                *model = msg_model.clone();
 
                 let content = extract_assistant_content(&value);
                 let usage = extract_usage(&value);
@@ -1299,6 +1347,7 @@ impl ClaudeParser {
             model,
             title,
             ai_title,
+            summary_title,
             first_timestamp,
             last_timestamp,
             ..
@@ -1320,8 +1369,7 @@ impl ClaudeParser {
             context_window_max_tokens,
         );
 
-        // Prefer Claude Code's own AI-generated title when present.
-        let title = ai_title.or(title);
+        let title = summary_title.or(ai_title).or(title);
 
         let summary = ConversationSummary {
             id: conversation_id.to_string(),
@@ -2180,6 +2228,69 @@ mod tests {
 
         assert_eq!(detail.summary.title.as_deref(), Some("Concise AI Summary"));
         assert_eq!(summary.title.as_deref(), Some("Concise AI Summary"));
+    }
+
+    #[test]
+    fn custom_title_overrides_ai_title_and_latest_assistant_model_wins() {
+        let path = std::env::temp_dir().join(format!(
+            "codeg-claude-custom-title-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let lines = [
+            serde_json::json!({
+                "type": "user", "sessionId": "custom-title-test",
+                "timestamp": "2026-03-01T10:00:00Z", "cwd": "/tmp/demo",
+                "message": { "content": [{"type": "text", "text": "first prompt"}] }
+            }),
+            serde_json::json!({
+                "type": "assistant", "sessionId": "custom-title-test",
+                "timestamp": "2026-03-01T10:00:01Z",
+                "message": { "model": "claude-old", "content": [] }
+            }),
+            serde_json::json!({
+                "type": "ai-title", "sessionId": "custom-title-test",
+                "aiTitle": "Automatic title"
+            }),
+            serde_json::json!({
+                "type": "summary", "sessionId": "custom-title-test",
+                "summary": "Earlier human title"
+            }),
+            serde_json::json!({
+                "type": "assistant", "sessionId": "custom-title-test",
+                "timestamp": "2026-03-01T10:00:02Z",
+                "message": { "model": "claude-new", "content": [] }
+            }),
+            serde_json::json!({
+                "type": "custom-title", "sessionId": "custom-title-test",
+                "customTitle": "Current human title"
+            }),
+        ];
+        fs::write(
+            &path,
+            lines
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write fixture");
+
+        let parser = ClaudeParser {
+            base_dir: PathBuf::new(),
+        };
+        let detail = parser
+            .parse_conversation_detail(&path, "custom-title-test")
+            .expect("parse detail");
+        let summary = parser
+            .parse_jsonl_summary(&path)
+            .expect("parse summary")
+            .expect("summary present");
+        fs::remove_file(&path).expect("cleanup fixture");
+
+        assert_eq!(detail.summary.title.as_deref(), Some("Current human title"));
+        assert_eq!(summary.title.as_deref(), Some("Current human title"));
+        assert_eq!(detail.summary.model.as_deref(), Some("claude-new"));
+        assert_eq!(summary.model.as_deref(), Some("claude-new"));
     }
 
     #[test]
